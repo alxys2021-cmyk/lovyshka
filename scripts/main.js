@@ -1,6 +1,5 @@
 import { world, system, ItemStack } from "@minecraft/server";
 
-// Хранилище для перехвата предмета ДО постановки блока
 const pendingTrapPlacements = new Map();
 
 // ==================== 1. ПРИВЕТСТВИЕ ====================
@@ -8,7 +7,7 @@ world.afterEvents.playerSpawn.subscribe((eventData) => {
     if (eventData.initialSpawn) {
         eventData.player.sendMessage("§a[Система] Мод «Ледяная Ловушка» загружен!");
         eventData.player.sendMessage("§eКрафт: положи в инвентарь Эндер-жемчуг, Золото, Алмаз и Лазурит, затем поставь ЛЮБОЙ блок!");
-        eventData.player.sendMessage("§eУ ловушки 3 заряда, КД — 45 секунд.");
+        eventData.player.sendMessage("§eЛовушка — это Око Эндера с 3 зарядами. КД — 45 секунд.");
     }
 });
 
@@ -19,8 +18,7 @@ world.beforeEvents.playerPlaceBlock.subscribe((eventData) => {
 
     if (!item) return;
 
-    // Если игрок ставит голубой лед
-    if (item.typeId === "minecraft:blue_ice") {
+    if (item.typeId === "minecraft:ender_eye") {
         let lore = [];
         try {
             lore = item.getLore() || [];
@@ -33,7 +31,6 @@ world.beforeEvents.playerPlaceBlock.subscribe((eventData) => {
                 const match = line.match(/uses:(\d+)/);
                 if (match) uses = parseInt(match[1]);
             }
-            // Сохраняем данные предмета до того, как игра его заберет
             pendingTrapPlacements.set(player.id, {
                 beforeAmount: item.amount,
                 uses: uses,
@@ -43,108 +40,110 @@ world.beforeEvents.playerPlaceBlock.subscribe((eventData) => {
     }
 });
 
-// ==================== 3. ПОСТАНОВКА БЛОКА (КРАФТ И ЛОВУШКА) ====================
+// ==================== 3. ПОСТАНОВКА БЛОКА (КРАФТ) ====================
 world.afterEvents.playerPlaceBlock.subscribe((eventData) => {
     const player = eventData.player;
     const block = eventData.block;
 
-    // --- ЧАСТЬ А: КРАФТ (если поставлен НЕ голубой лед) ---
-    if (block.typeId !== "minecraft:blue_ice") {
+    if (block.typeId !== "minecraft:ender_eye") {
         tryCraftTrap(player);
+    }
+});
+
+// ==================== 4. АКТИВАЦИЯ ЛОВУШКИ ====================
+world.afterEvents.itemUse.subscribe((eventData) => {
+    const player = eventData.source;
+    const item = eventData.itemStack;
+
+    if (!item || item.typeId !== "minecraft:ender_eye") return;
+
+    let lore = [];
+    try { lore = item.getLore() || []; } catch (e) {}
+
+    const isCrafted = lore.some(line => line.includes("crafted_ice_trap"));
+    if (!isCrafted) return;
+
+    let uses = 3;
+    for (const line of lore) {
+        const match = line.match(/uses:(\d+)/);
+        if (match) uses = parseInt(match[1]);
+    }
+
+    const inv = player.getComponent("inventory").container;
+    const slot = player.selectedSlotIndex;
+
+    // 1. Убираем 1 око из инвентаря
+    const currentItem = inv.getItem(slot);
+    const currentAmount = currentItem ? currentItem.amount : 0;
+    if (currentAmount > 1) {
+        currentItem.amount -= 1;
+        inv.setItem(slot, currentItem);
+    } else {
+        inv.setItem(slot, undefined);
+    }
+
+    // 2. Проверяем КД
+    const currentTime = Date.now();
+    const lastUse = player.getDynamicProperty("last_ice_trap_time") || 0;
+    const cooldownTime = 45 * 1000;
+
+    if (currentTime - lastUse < cooldownTime) {
+        const timeLeft = Math.ceil((cooldownTime - (currentTime - lastUse)) / 1000);
+        player.sendMessage(`§c[Ловушка] Подожди ещё §e${timeLeft} сек.§c перед использованием!`);
+        returnTrapToInventory(player, uses, item.nameTag, inv);
         return;
     }
 
-    // --- ЧАСТЬ Б: АКТИВАЦИЯ ЛОВУШКИ (если поставлен голубой лед) ---
-    if (block.typeId === "minecraft:blue_ice") {
-        const pending = pendingTrapPlacements.get(player.id);
-        pendingTrapPlacements.delete(player.id);
+    // 3. Проверяем заряды
+    if (uses <= 0) {
+        player.sendMessage("§c[Ловушка] У этого предмета закончились заряды!");
+        return;
+    }
 
-        // Если это обычный голубой лед (не крафченный) — ничего не делаем
-        if (!pending) return;
+    // 4. СРАБАТЫВАЕТ ЭФФЕКТ ЗАМОРОЗКИ
+    const loc = player.location;
+    let affected = 0;
 
-        // 1. Убираем поставленный блок с земли
-        block.setType("minecraft:air");
+    for (const p of world.getPlayers()) {
+        if (p.id === player.id) continue;
+        const dx = p.location.x - loc.x;
+        const dy = p.location.y - loc.y;
+        const dz = p.location.z - loc.z;
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
-        // 2. Убираем 1 предмет из инвентаря (защита от дюпа в креативе)
-        const inv = player.getComponent("inventory").container;
-        const slot = player.selectedSlotIndex;
-        const currentItem = inv.getItem(slot);
-        const currentAmount = currentItem ? currentItem.amount : 0;
-
-        // Если игра не забрала предмет (креатив) или забрала меньше — убираем вручную
-        if (currentAmount >= pending.beforeAmount && currentAmount > 0) {
-            if (currentAmount > 1) {
-                currentItem.amount -= 1;
-                inv.setItem(slot, currentItem);
-            } else {
-                inv.setItem(slot, undefined);
-            }
+        if (distance <= 15) {
+            p.addEffect("slowness", 200, { amplifier: 3 });
+            p.sendMessage("§c[Ловушка] Ты попал в ледяную ловушку! Замедление IV на 10 секунд.");
+            affected++;
         }
+    }
 
-        // 3. Проверяем КД (45 секунд)
-        const currentTime = Date.now();
-        const lastUse = player.getDynamicProperty("last_ice_trap_time") || 0;
-        const cooldownTime = 45 * 1000;
+    // === ЭФФЕКТ РЕГЕНЕРАЦИИ ДЛЯ АКТИВАТОРА (30 СЕКУНД) ===
+    player.addEffect("regeneration", 600, { amplifier: 1 }); // Регенерация II на 30 сек
 
-        if (currentTime - lastUse < cooldownTime) {
-            const timeLeft = Math.ceil((cooldownTime - (currentTime - lastUse)) / 1000);
-            player.sendMessage(`§c[Ловушка] Подожди ещё §e${timeLeft} сек.§c перед использованием!`);
-            // Возвращаем точно такой же блок (без изменений)
-            returnTrapToInventory(player, pending.uses, pending.nameTag, inv);
-            return;
-        }
+    world.sendMessage(`§b[Ледяная Ловушка] §e${player.name} активировал ловушку! §aЭффект сработал! §7(Заморожено: ${affected})`);
+    player.sendMessage("§b[Ловушка] §aЭффект заморозки успешно сработал! Тебе выдана Регенерация II на 30 сек.");
+    player.playSound("random.orb");
 
-        // 4. Проверяем заряды
-        if (pending.uses <= 0) {
-            player.sendMessage("§c[Ловушка] У этого блока закончились заряды!");
-            return;
-        }
+    // 5. Обновляем КД и заряды
+    player.setDynamicProperty("last_ice_trap_time", currentTime);
+    const newUses = uses - 1;
 
-        // 5. СРАБАТЫВАЕТ ЭФФЕКТ
-        const loc = block.location;
-        let affected = 0;
-
-        for (const p of world.getPlayers()) {
-            if (p.id === player.id) continue; // Не замораживаем себя
-
-            const dx = p.location.x - loc.x;
-            const dy = p.location.y - loc.y;
-            const dz = p.location.z - loc.z;
-            const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-            if (distance <= 15) {
-                p.addEffect("slowness", 200, { amplifier: 3 }); // Замедление IV на 10 сек
-                p.sendMessage("§c[Ловушка] Ты попал в ледяную ловушку! Замедление IV на 10 секунд.");
-                affected++;
-            }
-        }
-
-        // Сообщение в чат, что эффект сработал
-        world.sendMessage(`§b[Ледяная Ловушка] §e${player.name} активировал ловушку! §aЭффект сработал! §7(Заморожено игроков: ${affected})`);
-        player.sendMessage("§b[Ловушка] §aЭффект заморозки успешно сработал!");
-        player.playSound("random.orb");
-
-        // 6. Обновляем КД и заряды
-        player.setDynamicProperty("last_ice_trap_time", currentTime);
-        const newUses = pending.uses - 1;
-
-        if (newUses > 0) {
-            returnTrapToInventory(player, newUses, "§bЛедяная Ловушка", inv);
-            player.sendMessage(`§b[Ловушка] Осталось зарядов: §e${newUses}`);
-        } else {
-            player.sendMessage("§c[Ловушка] Это было последнее использование! Ловушка исчезла.");
-        }
+    if (newUses > 0) {
+        returnTrapToInventory(player, newUses, "§bЛедяная Ловушка", inv);
+        player.sendMessage(`§b[Ловушка] Осталось зарядов: §e${newUses}`);
+    } else {
+        player.sendMessage("§c[Ловушка] Это было последнее использование! Ловушка исчезла.");
     }
 });
 
 // ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
 
-// Выдача ловушки в инвентарь
 function returnTrapToInventory(player, uses, nameTag, inv) {
-    const trap = new ItemStack("minecraft:blue_ice", 1);
+    const trap = new ItemStack("minecraft:ender_eye", 1);
     trap.nameTag = nameTag || "§bЛедяная Ловушка";
     trap.setLore([
-        "§7Поставь на землю, чтобы заморозить врагов!",
+        "§7Используй (ПКМ), чтобы заморозить врагов!",
         `§eЗаряды: ${uses}`,
         "§0crafted_ice_trap",
         `§0uses:${uses}`
@@ -154,11 +153,10 @@ function returnTrapToInventory(player, uses, nameTag, inv) {
         inv.addItem(trap);
     } catch (e) {
         player.dimension.spawnItem(trap, player.location);
-        player.sendMessage("§e[Ловушка] Инвентарь полон, блок выпал на землю.");
+        player.sendMessage("§e[Ловушка] Инвентарь полон, предмет выпал на землю.");
     }
 }
 
-// Крафт ловушки
 function tryCraftTrap(player) {
     const inv = player.getComponent("inventory").container;
     let hasPearl = false, hasGold = false, hasDiamond = false, hasLapis = false;
@@ -183,7 +181,6 @@ function tryCraftTrap(player) {
     }
 }
 
-// Удаление предмета по ID
 function removeItemById(inventory, typeId, amount) {
     for (let i = 0; i < inventory.size; i++) {
         const item = inventory.getItem(i);
